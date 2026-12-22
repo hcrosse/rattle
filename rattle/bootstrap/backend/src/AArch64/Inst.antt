@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 (ARMv8-A) registers, conditions, and core instructions for the bootstrap backend.
+-- `SP` is kept separate from `Reg` (`X0..X30`, `XZR`) via `BaseReg` and dedicated stack-pointer
+-- instructions so register 31 can never be conflated between `SP` and `XZR`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Instructions use Width
+from std.Bool use Bool, false, true
+
+pub data Reg : Type 0 where
+  X0 X1 X2 X3 X4 X5 X6 X7 : Reg
+  X8 X9 X10 X11 X12 X13 X14 X15 : Reg
+  X16 X17 X18 X19 X20 X21 X22 X23 : Reg
+  X24 X25 X26 X27 X28 X29 X30 : Reg
+  XZR : Reg
+
+abbrev pub reg_code : Reg → ℕ
+reg_code X0 = 0
+reg_code X1 = 1
+reg_code X2 = 2
+reg_code X3 = 3
+reg_code X4 = 4
+reg_code X5 = 5
+reg_code X6 = 6
+reg_code X7 = 7
+reg_code X8 = 8
+reg_code X9 = 9
+reg_code X10 = 10
+reg_code X11 = 11
+reg_code X12 = 12
+reg_code X13 = 13
+reg_code X14 = 14
+reg_code X15 = 15
+reg_code X16 = 16
+reg_code X17 = 17
+reg_code X18 = 18
+reg_code X19 = 19
+reg_code X20 = 20
+reg_code X21 = 21
+reg_code X22 = 22
+reg_code X23 = 23
+reg_code X24 = 24
+reg_code X25 = 25
+reg_code X26 = 26
+reg_code X27 = 27
+reg_code X28 = 28
+reg_code X29 = 29
+reg_code X30 = 30
+reg_code XZR = 31
+
+abbrev pub is_gpr : Reg → Bool
+is_gpr XZR = false
+is_gpr _ = true
+
+pub data BaseReg : Type 0 where
+  Gpr : Reg → BaseReg
+  Sp : BaseReg
+
+abbrev pub base_code : BaseReg → ℕ
+base_code (Gpr r) = reg_code r
+base_code Sp = 31
+
+abbrev pub fits_base : BaseReg → Bool
+fits_base (Gpr r) = is_gpr r
+fits_base Sp = true
+
+pub data Cond : Type 0 where
+  EQ NE CS CC MI PL VS VC HI LS GE LT GT LE AL : Cond
+
+abbrev pub cond_code : Cond → ℕ
+cond_code EQ = 0
+cond_code NE = 1
+cond_code CS = 2
+cond_code CC = 3
+cond_code MI = 4
+cond_code PL = 5
+cond_code VS = 6
+cond_code VC = 7
+cond_code HI = 8
+cond_code LS = 9
+cond_code GE = 10
+cond_code LT = 11
+cond_code GT = 12
+cond_code LE = 13
+cond_code AL = 14
+
+abbrev pub is_invertible : Cond → Bool
+is_invertible AL = false
+is_invertible _ = true
+
+abbrev pub invert_cond : Cond → Cond
+invert_cond EQ = NE
+invert_cond NE = EQ
+invert_cond CS = CC
+invert_cond CC = CS
+invert_cond MI = PL
+invert_cond PL = MI
+invert_cond VS = VC
+invert_cond VC = VS
+invert_cond HI = LS
+invert_cond LS = HI
+invert_cond GE = LT
+invert_cond LT = GE
+invert_cond GT = LE
+invert_cond LE = GT
+invert_cond AL = AL
+
+pub data Inst : Type 0 where
+  -- Moves and wide immediates
+  MovZ : (rd : Reg) (imm16 hw : ℕ) → Inst
+  MovK : (rd : Reg) (imm16 hw : ℕ) → Inst
+  MovR : (rd rm : Reg) → Inst
+  -- Stack pointer moves and arithmetic (encoding register 31 as `SP`, never shifted-reg)
+  MovFromSp : (rd : Reg) → Inst
+  MovToSp : (rn : Reg) → Inst
+  AddSpImm : (imm12 : ℕ) → Inst
+  SubSpImm : (imm12 : ℕ) → Inst
+  AddSpReg : (rm : Reg) → Inst
+  SubSpReg : (rm : Reg) → Inst
+  -- Arithmetic and logical
+  AddImm : (rd rn : Reg) (imm12 : ℕ) → Inst
+  SubImm : (rd rn : Reg) (imm12 : ℕ) → Inst
+  SubsImm : (rd rn : Reg) (imm12 : ℕ) → Inst
+  AddReg : (rd rn rm : Reg) → Inst
+  AddsReg : (rd rn rm : Reg) → Inst
+  AdcsReg : (rd rn rm : Reg) → Inst
+  SubReg : (rd rn rm : Reg) → Inst
+  SubsReg : (rd rn rm : Reg) → Inst
+  SbcsReg : (rd rn rm : Reg) → Inst
+  AndReg : (rd rn rm : Reg) → Inst
+  OrrReg : (rd rn rm : Reg) → Inst
+  EorReg : (rd rn rm : Reg) → Inst
+  -- Multiply and divide
+  Mul : (rd rn rm : Reg) → Inst
+  MSub : (rd rn rm ra : Reg) → Inst
+  UMulH : (rd rn rm : Reg) → Inst
+  UDiv : (rd rn rm : Reg) → Inst
+  -- Shifts
+  Lslv : (rd rn rm : Reg) → Inst
+  Lsrv : (rd rn rm : Reg) → Inst
+  Asrv : (rd rn rm : Reg) → Inst
+  LslImm : (rd rn : Reg) (shift : ℕ) → Inst
+  LsrImm : (rd rn : Reg) (shift : ℕ) → Inst
+  AsrImm : (rd rn : Reg) (shift : ℕ) → Inst
+  -- Extensions and bit manipulation
+  Uxt : Width → (rd rn : Reg) → Inst
+  Sxt : Width → (rd rn : Reg) → Inst
+  Clz : (rd rn : Reg) → Inst
+  Rbit : (rd rn : Reg) → Inst
+  -- NEON popcount sequence (FMOV D0, Xn; CNT V0.8B, V0.8B; ADDV B0, V0.8B; UMOV Wd, V0.B[0])
+  FmovD0FromX : (rn : Reg) → Inst
+  CntV08b : Inst
+  AddvB08b : Inst
+  UmovWFromV0b0 : (rd : Reg) → Inst
+  -- Conditional set
+  Cset : (rd : Reg) → Cond → Inst
+  -- Loads and stores (unsigned scaled offset and unscaled signed 9-bit offset)
+  LdrUoff : Width → (rt : Reg) (rn : BaseReg) (scaled_imm12 : ℕ) → Inst
+  StrUoff : Width → (rt : Reg) (rn : BaseReg) (scaled_imm12 : ℕ) → Inst
+  Ldur : Width → (rt : Reg) (rn : BaseReg) (simm9 : ℕ) → Inst
+  Stur : Width → (rt : Reg) (rn : BaseReg) (simm9 : ℕ) → Inst
+  -- Branches (offsets in 4-byte instructions, two's complement)
+  B : (imm26 : ℕ) → Inst
+  BCond : Cond → (imm19 : ℕ) → Inst
+  Cbz : (rt : Reg) (imm19 : ℕ) → Inst
+  Cbnz : (rt : Reg) (imm19 : ℕ) → Inst
+  -- System and control
+  Ret : Inst
+  Svc : (imm16 : ℕ) → Inst
+  MrsTpidrEl0 : (rt : Reg) → Inst
+  Nop : Inst
+  Brk : (imm16 : ℕ) → Inst

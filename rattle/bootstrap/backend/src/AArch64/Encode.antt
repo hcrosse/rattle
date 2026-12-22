@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bit-exact AArch64 32-bit instruction encoder for the bootstrap backend.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.AArch64.Inst use
+    AdcsReg, AddImm, AddReg, AddSpImm, AddSpReg, AddsReg, AddvB08b, AndReg, AsrImm, Asrv, B, BCond,
+    BaseReg, Brk, Cbnz, Cbz, Clz, CntV08b, Cset, EorReg, FmovD0FromX, Inst, LdrUoff, Ldur, LslImm,
+    Lslv, LsrImm, Lsrv, MSub, MovFromSp, MovK, MovR, MovToSp, MovZ, MrsTpidrEl0, Mul, Nop, OrrReg,
+    Rbit, Reg, Ret, SbcsReg, StrUoff, Stur, SubImm, SubReg, SubSpImm, SubSpReg, SubsImm, SubsReg,
+    Svc, Sxt, UDiv, UMulH, UmovWFromV0b0, Uxt, base_code, cond_code, fits_base, invert_cond, is_gpr,
+    is_invertible, reg_code
+from RattleMini.Code use Code, given, nothing, piece, ◌++◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- Field placement helpers (non-overlapping bit ranges).
+abbrev field_rd : Reg → ℕ
+field_rd r = reg_code r
+
+abbrev field_rn : Reg → ℕ
+field_rn r = reg_code r * 32
+
+abbrev field_base : BaseReg → ℕ
+field_base b = base_code b * 32
+
+abbrev field_rm : Reg → ℕ
+field_rm r = reg_code r * 65536
+
+abbrev field_ra : Reg → ℕ
+field_ra r = reg_code r * 1024
+
+abbrev width_shift : Width → ℕ
+width_shift Bits8 = 0
+width_shift Bits16 = 1
+width_shift Bits32 = 2
+width_shift Bits64 = 3
+
+abbrev mem_base : Width → ℕ → ℕ
+mem_base w base = width_shift w * 2 ^ 30 + base
+
+abbrev pub fits : Inst → Bool
+fits (MovZ _ imm16 hw) = ltb imm16 65536 && ltb hw 4
+fits (MovK _ imm16 hw) = ltb imm16 65536 && ltb hw 4
+fits (MovFromSp rd) = is_gpr rd
+fits (MovToSp rn) = is_gpr rn
+fits (AddSpImm imm12) = ltb imm12 4096
+fits (SubSpImm imm12) = ltb imm12 4096
+fits (AddImm rd rn imm12) = is_gpr rd && is_gpr rn && ltb imm12 4096
+fits (SubImm rd rn imm12) = is_gpr rd && is_gpr rn && ltb imm12 4096
+fits (SubsImm _ rn imm12) = is_gpr rn && ltb imm12 4096
+fits (LslImm _ _ shift) = ltb shift 64
+fits (LsrImm _ _ shift) = ltb shift 64
+fits (AsrImm _ _ shift) = ltb shift 64
+fits (Cset _ c) = is_invertible c
+fits (LdrUoff _ _ rn scaled_imm12) = fits_base rn && ltb scaled_imm12 4096
+fits (StrUoff _ _ rn scaled_imm12) = fits_base rn && ltb scaled_imm12 4096
+fits (Ldur _ _ rn simm9) = fits_base rn && ltb simm9 512
+fits (Stur _ _ rn simm9) = fits_base rn && ltb simm9 512
+fits (B imm26) = ltb imm26 (2 ^ 26)
+fits (BCond _ imm19) = ltb imm19 (2 ^ 19)
+fits (Cbz _ imm19) = ltb imm19 (2 ^ 19)
+fits (Cbnz _ imm19) = ltb imm19 (2 ^ 19)
+fits (Svc imm16) = ltb imm16 65536
+fits (Brk imm16) = ltb imm16 65536
+fits _ = true
+
+abbrev encode_word : Inst → ℕ
+encode_word (MovZ rd imm16 hw) =
+    0xD280_0000 + (hw % 4) * 0x20_0000 + (imm16 % 65536) * 32 + field_rd rd
+encode_word (MovK rd imm16 hw) =
+    0xF280_0000 + (hw % 4) * 0x20_0000 + (imm16 % 65536) * 32 + field_rd rd
+encode_word (MovR rd rm) = 0xAA00_03E0 + field_rm rm + field_rd rd
+encode_word (MovFromSp rd) = 0x9100_03E0 + field_rd rd
+encode_word (MovToSp rn) = 0x9100_001F + field_rn rn
+encode_word (AddSpImm imm12) = 0x9100_03FF + (imm12 % 4096) * 1024
+encode_word (SubSpImm imm12) = 0xD100_03FF + (imm12 % 4096) * 1024
+encode_word (AddSpReg rm) = 0x8B20_63FF + field_rm rm
+encode_word (SubSpReg rm) = 0xCB20_63FF + field_rm rm
+encode_word (AddImm rd rn imm12) = 0x9100_0000 + (imm12 % 4096) * 1024 + field_rn rn + field_rd rd
+encode_word (SubImm rd rn imm12) = 0xD100_0000 + (imm12 % 4096) * 1024 + field_rn rn + field_rd rd
+encode_word (SubsImm rd rn imm12) = 0xF100_0000 + (imm12 % 4096) * 1024 + field_rn rn + field_rd rd
+encode_word (AddReg rd rn rm) = 0x8B00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (AddsReg rd rn rm) = 0xAB00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (AdcsReg rd rn rm) = 0xBA00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (SubReg rd rn rm) = 0xCB00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (SubsReg rd rn rm) = 0xEB00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (SbcsReg rd rn rm) = 0xFA00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (AndReg rd rn rm) = 0x8A00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (OrrReg rd rn rm) = 0xAA00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (EorReg rd rn rm) = 0xCA00_0000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (Mul rd rn rm) = 0x9B00_7C00 + field_rm rm + field_rn rn + field_rd rd
+encode_word (MSub rd rn rm ra) = 0x9B00_8000 + field_rm rm + field_ra ra + field_rn rn + field_rd rd
+encode_word (UMulH rd rn rm) = 0x9BC0_7C00 + field_rm rm + field_rn rn + field_rd rd
+encode_word (UDiv rd rn rm) = 0x9AC0_0800 + field_rm rm + field_rn rn + field_rd rd
+encode_word (Lslv rd rn rm) = 0x9AC0_2000 + field_rm rm + field_rn rn + field_rd rd
+encode_word (Lsrv rd rn rm) = 0x9AC0_2400 + field_rm rm + field_rn rn + field_rd rd
+encode_word (Asrv rd rn rm) = 0x9AC0_2800 + field_rm rm + field_rn rn + field_rd rd
+encode_word (LslImm rd rn shift) =
+    let s = shift % 64 in
+    elim (eqb s 0) [
+      | true ↦ 0xAA00_03E0 + field_rm rn + field_rd rd
+      | false ↦ 0xD340_0000 + (64 - s) * 65536 + (63 - s) * 1024 + field_rn rn + field_rd rd
+    ]
+encode_word (LsrImm rd rn shift) = 0xD340_FC00 + (shift % 64) * 65536 + field_rn rn + field_rd rd
+encode_word (AsrImm rd rn shift) = 0x9340_FC00 + (shift % 64) * 65536 + field_rn rn + field_rd rd
+encode_word (Uxt Bits8 rd rn) = 0x5300_1C00 + field_rn rn + field_rd rd
+encode_word (Uxt Bits16 rd rn) = 0x5300_3C00 + field_rn rn + field_rd rd
+encode_word (Uxt Bits32 rd rn) = 0x2A00_03E0 + field_rm rn + field_rd rd
+encode_word (Uxt Bits64 rd rn) = 0xAA00_03E0 + field_rm rn + field_rd rd
+encode_word (Sxt Bits8 rd rn) = 0x9340_1C00 + field_rn rn + field_rd rd
+encode_word (Sxt Bits16 rd rn) = 0x9340_3C00 + field_rn rn + field_rd rd
+encode_word (Sxt Bits32 rd rn) = 0x9340_7C00 + field_rn rn + field_rd rd
+encode_word (Sxt Bits64 rd rn) = 0xAA00_03E0 + field_rm rn + field_rd rd
+encode_word (Clz rd rn) = 0xDAC0_1000 + field_rn rn + field_rd rd
+encode_word (Rbit rd rn) = 0xDAC0_0000 + field_rn rn + field_rd rd
+encode_word (FmovD0FromX rn) = 0x9E67_0000 + field_rn rn
+encode_word CntV08b = 0x0E20_5800
+encode_word AddvB08b = 0x0E31_B800
+encode_word (UmovWFromV0b0 rd) = 0x0E01_3C00 + field_rd rd
+encode_word (Cset rd c) = 0x9A9F_07E0 + cond_code (invert_cond c) * 4096 + field_rd rd
+encode_word (LdrUoff w rt rn scaled_imm12) =
+    mem_base w 0x3940_0000 + (scaled_imm12 % 4096) * 1024 + field_base rn + field_rd rt
+encode_word (StrUoff w rt rn scaled_imm12) =
+    mem_base w 0x3900_0000 + (scaled_imm12 % 4096) * 1024 + field_base rn + field_rd rt
+encode_word (Ldur w rt rn simm9) =
+    mem_base w 0x3840_0000 + (simm9 % 512) * 4096 + field_base rn + field_rd rt
+encode_word (Stur w rt rn simm9) =
+    mem_base w 0x3800_0000 + (simm9 % 512) * 4096 + field_base rn + field_rd rt
+encode_word (B imm26) = 0x1400_0000 + imm26 % 2 ^ 26
+encode_word (BCond c imm19) = 0x5400_0000 + (imm19 % 2 ^ 19) * 32 + cond_code c
+encode_word (Cbz rt imm19) = 0xB400_0000 + (imm19 % 2 ^ 19) * 32 + field_rd rt
+encode_word (Cbnz rt imm19) = 0xB500_0000 + (imm19 % 2 ^ 19) * 32 + field_rd rt
+encode_word Ret = 0xD65F_03C0
+encode_word (Svc imm16) = 0xD400_0001 + (imm16 % 65536) * 32
+encode_word (MrsTpidrEl0 rt) = 0xD53B_D040 + field_rd rt
+encode_word Nop = 0xD503_201F
+encode_word (Brk imm16) = 0xD420_0000 + (imm16 % 65536) * 32
+
+unfoldable pub emit : Inst → Code
+emit inst = given (fits inst) (piece 4 (encode_word inst))
+
+abbrev pub assemble : List Inst → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest

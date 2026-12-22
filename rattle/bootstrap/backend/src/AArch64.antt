@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 lowering for `Words.antt` (`Unary`, `Binary`, `Word`, and `Command`).
+--
+-- Register convention for the bootstrap word compiler:
+--   X0        primary accumulator (analogous to `rax`)
+--   X1        secondary operand (analogous to `rcx`)
+--   X2..X7    working registers
+--   X9, X10   scratch registers
+--   X15       scratch register for materialized immediates and offsets
+--   X29       frame pointer (analogous to `rbp`)
+--   SP        stack pointer (256-byte temporary area below `SP` via `STUR`/`LDUR`)
+--   TPIDR_EL0 thread pointer
+
+pub mod Inst
+pub mod Encode
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from RattleMini.AArch64.Encode use assemble, emit
+from RattleMini.AArch64.Inst use
+    AdcsReg, AddImm, AddReg, AddsReg, AddvB08b, AndReg, Asrv, B, BCond, CC, Cbz, Clz, CntV08b, Cond,
+    Cset, EQ, EorReg, FmovD0FromX, Gpr, HI, LT, LdrUoff, Ldur, Lslv, Lsrv, MSub, MovK, MovR, MovZ,
+    MrsTpidrEl0, Mul, OrrReg, Rbit, Reg, SbcsReg, Sp, StrUoff, Stur, SubImm, SubReg, SubsReg, Sxt,
+    UDiv, UMulH, UmovWFromV0b0, Uxt, X0, X1, X10, X15, X2, X29, X3, X4, X5, X6, X7, X9, XZR,
+    reg_code
+from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Command, Half, Unary, Word, above, add, address_of, and, below, binary, branch, choose,
+    compare_bytes, copy, count_ones, divide, fill_bytes, high, is_below, is_equal, is_less,
+    leading_zeros, load, long_quotient, long_remainder, low, move_bytes, multiply, multiply_high,
+    number, or, remainder, shift_left, shift_right, shift_right_signed, sign_extend_from, skip,
+    spread, store, store_long, subtract, thread_pointer, trailing_zeros, unary, xor, zero_extend,
+    ◌⨾◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use none, some
+
+abbrev pub inst_size : ℕ
+inst_size = 4
+
+abbrev pub is_working : Reg → Bool
+is_working X0 = true
+is_working X1 = true
+is_working X2 = true
+is_working X3 = true
+is_working X4 = true
+is_working X5 = true
+is_working X6 = true
+is_working X7 = true
+is_working X9 = true
+is_working X10 = true
+is_working X15 = true
+is_working _ = false
+
+-- ---- Register moves
+
+unfoldable pub from_x0 : Reg → Code
+from_x0 X0 = nothing
+from_x0 r = emit (MovR r X0)
+
+unfoldable pub to_x0 : Reg → Code
+to_x0 X0 = nothing
+to_x0 r = emit (MovR X0 r)
+
+-- ---- Immediates and offsets
+
+unfoldable pub movk_if_nonzero : Reg → (chunk hw : ℕ) → Code
+movk_if_nonzero r chunk hw = elim (eqb chunk 0) [ true ↦ nothing | false ↦ emit (MovK r chunk hw) ]
+
+unfoldable pub load_imm64 : Reg → ℕ → Code
+load_imm64 r value =
+    let v = value % 2 ^ 64 in
+    let w0 = v % 65536 in
+    let w1 = (v / 65536) % 65536 in
+    let w2 = (v / 2 ^ 32) % 65536 in
+    let w3 = (v / 2 ^ 48) % 65536 in
+    emit (MovZ r w0 0) ++ movk_if_nonzero r w1 1 ++ movk_if_nonzero r w2 2 ++ movk_if_nonzero r w3 3
+
+-- Fixed 2-instruction materialization for 32-bit offsets so `Survey` slot sizes never shift.
+unfoldable pub load_imm32_fixed : Reg → ℕ → Code
+load_imm32_fixed r value = assemble [ MovZ r (value % 65536) 0, MovK r ((value / 65536) % 65536) 1 ]
+
+unfoldable pub add_imm_or_reg : (rd rn : Reg) (offset : ℕ) → Code
+add_imm_or_reg rd rn offset = elim (ltb offset 4096) [
+  | true ↦ emit (AddImm rd rn offset)
+  | false ↦ given (not (eqb (reg_code rn) 15)) (load_imm64 X15 offset ++ emit (AddReg rd rn X15))
+]
+
+unfoldable pub sub_imm_or_reg : (rd rn : Reg) (offset : ℕ) → Code
+sub_imm_or_reg rd rn offset = elim (ltb offset 4096) [
+  | true ↦ emit (SubImm rd rn offset)
+  | false ↦ given (not (eqb (reg_code rn) 15)) (load_imm64 X15 offset ++ emit (SubReg rd rn X15))
+]
+
+-- ---- Branches (distances in bytes, counted past the branch instruction itself)
+
+unfoldable pub jump : (byte_distance : ℕ) → Code
+jump distance =
+    let words = (distance + 4) / 4 in
+    given (eqb (distance % 4) 0 && ltb words (2 ^ 25)) (emit (B words))
+
+unfoldable pub jump_back : (bytes_before_branch : ℕ) → Code
+jump_back distance =
+    let words = distance / 4 in
+    given (eqb (distance % 4) 0 && (ltb 0 words && leb words (2 ^ 25))) (emit (B (2 ^ 26 - words)))
+
+unfoldable pub jump_if : Cond → (byte_distance : ℕ) → Code
+jump_if c distance =
+    let words = (distance + 4) / 4 in
+    given (eqb (distance % 4) 0 && ltb words (2 ^ 18)) (emit (BCond c words))
+
+unfoldable pub cbz : Reg → (byte_distance : ℕ) → Code
+cbz r distance =
+    let words = (distance + 4) / 4 in
+    given (eqb (distance % 4) 0 && ltb words (2 ^ 18)) (emit (Cbz r words))
+
+unfoldable pub jump_over : (distance : ℕ) → Code
+jump_over zero = nothing
+jump_over (suc less) = jump (suc less)
+
+-- ---- Temporaries
+-- The 256 bytes below `SP` hold temporaries (`STUR`/`LDUR` simm9 in [-256, 255]). Like
+-- `Frames.antt`, this assumes no signal handler runs on this stack.
+
+unfoldable pub spill : (depth : ℕ) → Code
+spill depth =
+    let off = 8 * depth + 8 in
+    given (leb off temporary_bytes) (emit (Stur Bits64 X0 Sp (512 - off)))
+
+unfoldable pub reload : Reg → (depth : ℕ) → Code
+reload r depth =
+    let off = 8 * depth + 8 in given (leb off temporary_bytes) (emit (Ldur Bits64 r Sp (512 - off)))
+
+-- ---- Unary and binary operators
+
+unfoldable pub unary_code : Unary → Reg → Code
+unary_code (zero_extend w) r = emit (Uxt w r r)
+unary_code (sign_extend_from w) r = emit (Sxt w r r)
+unary_code leading_zeros r = emit (Clz r r)
+unary_code trailing_zeros r = assemble [ Rbit r r, Clz r r ]
+unary_code count_ones r = assemble [ FmovD0FromX r, CntV08b, AddvB08b, UmovWFromV0b0 r ]
+
+-- Binary operators with first operand in `X0` and second operand in `X1`, result in `X0`.
+unfoldable pub binary_on_regs : Binary → Code
+binary_on_regs add = emit (AddReg X0 X0 X1)
+binary_on_regs subtract = emit (SubReg X0 X0 X1)
+binary_on_regs multiply = emit (Mul X0 X0 X1)
+binary_on_regs multiply_high = emit (UMulH X0 X0 X1)
+binary_on_regs divide = emit (UDiv X0 X0 X1)
+binary_on_regs remainder = assemble [ UDiv X9 X0 X1, MSub X0 X9 X1 X0 ]
+binary_on_regs and = emit (AndReg X0 X0 X1)
+binary_on_regs or = emit (OrrReg X0 X0 X1)
+binary_on_regs xor = emit (EorReg X0 X0 X1)
+binary_on_regs shift_left = emit (Lslv X0 X0 X1)
+binary_on_regs shift_right = emit (Lsrv X0 X0 X1)
+binary_on_regs shift_right_signed = emit (Asrv X0 X0 X1)
+binary_on_regs is_equal = assemble [ SubsReg XZR X0 X1, Cset X0 EQ ]
+binary_on_regs is_below = assemble [ SubsReg XZR X0 X1, Cset X0 CC ]
+binary_on_regs is_less = assemble [ SubsReg XZR X0 X1, Cset X0 LT ]
+
+-- ---- Loop helpers
+
+-- Runs `body` while `r != 0`.
+unfoldable pub until_zero : Reg → (body : Code) → Code
+until_zero r body = cbz r (size_of body + inst_size) ++ body ++ jump_back (inst_size + size_of body)
+
+-- ---- 128-bit unsigned division (X2:X0 / X3:X1 -> quotient X2:X0, remainder X5:X4)
+
+abbrev pub double_128 : Code
+double_128 = assemble [ AddsReg X0 X0 X0, AdcsReg X2 X2 X2, AdcsReg X4 X4 X4, AdcsReg X5 X5 X5 ]
+
+abbrev pub compare_long : Code
+compare_long = assemble [ SubsReg X9 X4 X1, SbcsReg X10 X5 X3 ]
+
+abbrev pub take_divisor : Code
+take_divisor = assemble [ SubsReg X4 X4 X1, SbcsReg X5 X5 X3, AddImm X0 X0 1 ]
+
+unfoldable pub division_step : Code
+division_step =
+    double_128
+    ++ compare_long
+    ++ jump_if CC (size_of take_divisor)
+    ++ take_divisor
+    ++ emit (SubImm X6 X6 1)
+
+unfoldable pub long_division : Code
+long_division = assemble [ MovZ X4 0 0, MovZ X5 0 0, MovZ X6 128 0 ] ++ until_zero X6 division_step
+
+abbrev pub in_half : Half → (low_reg high_reg : Reg) → Code
+in_half low r _ = to_x0 r
+in_half high _ r = to_x0 r
+
+-- ---- Byte comparison (`X0` = left, `X4` = right, `X1` = count -> `X0` in {-1, 0, 1})
+
+abbrev pub next_byte : Code
+next_byte = assemble [ MovZ X0 0 0, AddImm X2 X2 1, AddImm X4 X4 1, SubImm X1 X1 1 ]
+
+unfoldable pub comparison_step : Code
+comparison_step =
+    let unless_above = jump_if HI (size_of next_byte + inst_size) ++ next_byte in
+    let unless_below = emit (MovZ X0 1 0) ++ unless_above in
+    let neg_one = load_imm64 X0 (2 ^ 64 - 1) in
+    assemble [ LdrUoff Bits8 X9 (Gpr X2) 0, LdrUoff Bits8 X10 (Gpr X4) 0, SubsReg XZR X9 X10 ]
+    ++ neg_one
+    ++ jump_if CC (size_of unless_below + inst_size)
+    ++ unless_below
+
+unfoldable pub comparison : Code
+comparison = assemble [ MovR X2 X0, MovZ X0 0 0 ] ++ until_zero X1 comparison_step
+
+-- ---- Byte copy, move, and fill loops
+
+-- Byte-by-byte upward copy: `X2` = to, `X3` = from, `X4` = count.
+unfoldable pub copy_bytes_up : Code
+copy_bytes_up = until_zero X4 (
+    assemble [ LdrUoff Bits8 X9 (Gpr X3) 0, StrUoff Bits8 X9 (Gpr X2) 0, AddImm X2 X2 1,
+      AddImm X3 X3 1, SubImm X4 X4 1 ])
+
+-- Byte-by-byte downward copy: `X2` = to + count, `X3` = from + count, `X4` = count.
+unfoldable pub copy_bytes_down : Code
+copy_bytes_down = until_zero X4 (
+    assemble [ SubImm X2 X2 1, SubImm X3 X3 1, LdrUoff Bits8 X9 (Gpr X3) 0,
+      StrUoff Bits8 X9 (Gpr X2) 0, SubImm X4 X4 1 ])
+
+-- Overlapping-safe move (`X2` = to, `X3` = from, `X4` = count).
+unfoldable pub move_either_way : Code
+move_either_way =
+    let downward = assemble [ AddReg X2 X2 X4, AddReg X3 X3 X4 ] ++ copy_bytes_down in
+    assemble [ SubReg X9 X2 X3, SubsReg XZR X9 X4 ]
+    ++ jump_if CC (size_of copy_bytes_up + inst_size)
+    ++ copy_bytes_up
+    ++ jump (size_of downward)
+    ++ downward
+
+-- Byte fill (`X2` = to, `X3` = byte, `X4` = count).
+unfoldable pub fill_loop : Code
+fill_loop = until_zero X4 (assemble [ StrUoff Bits8 X3 (Gpr X2) 0, AddImm X2 X2 1, SubImm X4 X4 1 ])
+
+-- ---- Word lowering
+
+abbrev pub Target : Type 0
+Target = Reg → (depth : ℕ) → Code
+
+-- True only when `into word r depth` modifies exclusively `r` (never clobbering `X15` or `V0`).
+unfoldable pub is_chain : Word → Bool
+is_chain (number _) = true
+is_chain (below offset) = ltb offset 4096
+is_chain (above offset) = ltb offset 4096
+is_chain thread_pointer = true
+is_chain (load _ address) = is_chain address
+is_chain (unary count_ones _) = false
+is_chain (unary _ a) = is_chain a
+is_chain _ = false
+
+unfoldable pub operands : (first second : Target) (second_is_chain : Bool) (depth : ℕ) → Code
+operands first second true depth = first X0 depth ++ second X1 depth
+operands first second false depth =
+    (second X0 depth ++ spill depth) ++ first X0 (depth + 1) ++ reload X1 depth
+
+unfoldable pub long_operands : (a b c d : Target) (depth : ℕ) → Code
+long_operands a b c d depth =
+    (d X0 depth ++ spill depth)
+    ++ (c X0 (depth + 1) ++ spill (depth + 1))
+    ++ (b X0 (depth + 2) ++ spill (depth + 2))
+    ++ a X0 (depth + 3)
+    ++ reload X3 depth
+    ++ reload X1 (depth + 1)
+    ++ reload X2 (depth + 2)
+
+mod _ (places : Places) where
+  unfoldable pub item_address : Reg → Item → Code
+  item_address r item = mention item ++ elim (places item) [
+    | some offset ↦ given (not (eqb (reg_code r) 15) && ltb offset (2 ^ 31)) (
+        emit (Ldur Bits64 r (Gpr X29) (512 - image_depth))
+        ++ load_imm32_fixed X15 offset
+        ++ emit (AddReg r r X15))
+    | none ↦ invalid
+  ]
+
+  unfoldable pub into : Word → Target
+  into (number n) r _ = load_imm64 r n
+  into (below offset) r _ = sub_imm_or_reg r X29 offset
+  into (above offset) r _ = add_imm_or_reg r X29 offset
+  into (address_of item) r _ = item_address r item
+  into thread_pointer r _ = emit (MrsTpidrEl0 r)
+  into (load w address) r depth = into address r depth ++ emit (LdrUoff w r (Gpr r) 0)
+  into (unary op a) r depth = into a r depth ++ unary_code op r
+  into (binary op a b) r depth =
+      operands (into a) (into b) (is_chain b) depth ++ binary_on_regs op ++ from_x0 r
+  into (choose test a b) r depth =
+      let second = into b X0 depth in
+      let first = into a X0 depth ++ jump_over (size_of second) in
+      into test X0 depth ++ cbz X0 (size_of first) ++ first ++ second ++ from_x0 r
+  into (long_quotient half a b c d) r depth =
+      long_operands (into a) (into b) (into c) (into d) depth
+      ++ long_division
+      ++ in_half half X0 X2
+      ++ from_x0 r
+  into (long_remainder half a b c d) r depth =
+      long_operands (into a) (into b) (into c) (into d) depth
+      ++ long_division
+      ++ in_half half X4 X5
+      ++ from_x0 r
+  into (compare_bytes left right count) r depth =
+      (into right X0 depth ++ spill depth)
+      ++ operands (into left) (into count) (is_chain count) (depth + 1)
+      ++ reload X4 depth
+      ++ comparison
+      ++ from_x0 r
+
+  abbrev pub word_code : Word → (depth : ℕ) → Code
+  word_code word = into word X0
+
+  -- ---- Command lowering
+
+  -- Evaluates three words into `X2`, `X3`, `X4`.
+  unfoldable pub three_operands : (a b c : Word) → Code
+  three_operands a b c =
+      (into a X0 0 ++ spill 0)
+      ++ (into b X0 1 ++ spill 1)
+      ++ into c X0 2
+      ++ reload X2 0
+      ++ reload X3 1
+      ++ emit (MovR X4 X0)
+
+  unfoldable pub command_code : Command → Code
+  command_code skip = nothing
+  command_code (first ⨾ rest) = command_code first ++ command_code rest
+  command_code (branch test a b) =
+      let second = command_code b in
+      let first = command_code a ++ jump_over (size_of second) in
+      into test X0 0 ++ cbz X0 (size_of first) ++ first ++ second
+  command_code (store w to val) =
+      (into to X0 0 ++ spill 0) ++ into val X0 1 ++ reload X2 0 ++ emit (StrUoff w X0 (Gpr X2) 0)
+  command_code (store_long to low_word high_word) =
+      (into to X0 0 ++ spill 0)
+      ++ (into high_word X0 1 ++ spill 1)
+      ++ into low_word X0 2
+      ++ reload X2 0
+      ++ reload X3 1
+      ++ assemble [ StrUoff Bits64 X0 (Gpr X2) 0, StrUoff Bits64 X3 (Gpr X2) 1 ]
+  command_code (copy size to from) =
+      (into to X0 0 ++ spill 0)
+      ++ into from X0 1
+      ++ reload X2 0
+      ++ emit (MovR X3 X0)
+      ++ load_imm64 X4 size
+      ++ copy_bytes_up
+  command_code (move_bytes to from count) = three_operands to from count ++ move_either_way
+  command_code (fill_bytes to byte count) = three_operands to byte count ++ fill_loop
+  command_code (spread to size count) =
+      into to X0 0
+      ++ emit (MovR X3 X0)
+      ++ add_imm_or_reg X2 X3 size
+      ++ load_imm64 X4 (size * (count - 1))
+      ++ copy_bytes_up

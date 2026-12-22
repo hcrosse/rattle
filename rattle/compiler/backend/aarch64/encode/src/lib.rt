@@ -1,0 +1,229 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bit-exact AArch64 32-bit instruction encoder.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use aarch64::{Alu3Op, Base, Cond, Inst};
+use machine::{Reg, Width};
+
+/// Every AArch64 instruction is exactly 4 bytes.
+pub const MAX_LENGTH: usize = 4;
+
+/// Two's complement bits of a signed 32-bit integer (negative signed-to-unsigned casts are UB).
+fn bits32(x: i32) -> u32 {
+    if x >= 0 { x as u32 } else { !((-1 - x) as u32) }
+}
+
+fn is_gpr(r: Reg) -> bool {
+    r.n < 31
+}
+
+fn is_reg(r: Reg) -> bool {
+    r.n < 32
+}
+
+fn base_valid(b: Base) -> bool {
+    match b {
+        Base::Sp => true,
+        Base::Gpr { reg } => is_gpr(reg),
+    }
+}
+
+fn rd(r: Reg) -> u32 {
+    r.n & 31
+}
+
+fn rn(r: Reg) -> u32 {
+    (r.n & 31) << 5
+}
+
+fn base_rn(b: Base) -> u32 {
+    match b {
+        Base::Sp => 31 << 5,
+        Base::Gpr { reg } => rn(reg),
+    }
+}
+
+fn rm(r: Reg) -> u32 {
+    (r.n & 31) << 16
+}
+
+fn ra(r: Reg) -> u32 {
+    (r.n & 31) << 10
+}
+
+fn width_bits(w: Width) -> u32 {
+    match w {
+        Width::W8 => 0,
+        Width::W16 => 1 << 30,
+        Width::W32 => 2 << 30,
+        Width::W64 => 3 << 30,
+    }
+}
+
+fn alu3_opcode(op: Alu3Op) -> u32 {
+    match op {
+        Alu3Op::Add => 0x8B00_0000,
+        Alu3Op::Adds => 0xAB00_0000,
+        Alu3Op::Adcs => 0xBA00_0000,
+        Alu3Op::Sub => 0xCB00_0000,
+        Alu3Op::Subs => 0xEB00_0000,
+        Alu3Op::Sbcs => 0xFA00_0000,
+        Alu3Op::And => 0x8A00_0000,
+        Alu3Op::Orr => 0xAA00_0000,
+        Alu3Op::Eor => 0xCA00_0000,
+        Alu3Op::Mul => 0x9B00_7C00,
+        Alu3Op::UMulH => 0x9BC0_7C00,
+        Alu3Op::UDiv => 0x9AC0_0800,
+        Alu3Op::SDiv => 0x9AC0_0C00,
+        Alu3Op::Lslv => 0x9AC0_2000,
+        Alu3Op::Lsrv => 0x9AC0_2400,
+        Alu3Op::Asrv => 0x9AC0_2800,
+    }
+}
+
+/// Whether all registers, conditions, and immediates of `inst` are encodable in AArch64.
+pub fn can_encode(inst: &Inst) -> bool {
+    match *inst {
+        Inst::MovZ { dst, hw, .. } | Inst::MovK { dst, hw, .. } => is_reg(dst) && hw < 4,
+        Inst::MovR { dst, src } => is_reg(dst) && is_reg(src),
+        Inst::MovFromSp { dst } => is_gpr(dst),
+        Inst::MovToSp { rn: src } => is_gpr(src),
+        Inst::AddSpImm { imm12 } | Inst::SubSpImm { imm12 } => imm12 < 4096,
+        Inst::AddSpReg { rm: rhs } | Inst::SubSpReg { rm: rhs } => is_reg(rhs),
+        Inst::AddImm { dst, rn: base, imm12 } | Inst::SubImm { dst, rn: base, imm12 } => {
+            is_gpr(dst) && is_gpr(base) && imm12 < 4096
+        }
+        Inst::SubsImm { dst, rn: base, imm12 } => is_reg(dst) && is_gpr(base) && imm12 < 4096,
+        Inst::Alu3 { dst, rn: a, rm: b, .. } => is_reg(dst) && is_reg(a) && is_reg(b),
+        Inst::MSub { dst, rn: a, rm: b, ra: acc } => {
+            is_reg(dst) && is_reg(a) && is_reg(b) && is_reg(acc)
+        }
+        Inst::LslImm { dst, rn: a, shift }
+        | Inst::LsrImm { dst, rn: a, shift }
+        | Inst::AsrImm { dst, rn: a, shift } => is_reg(dst) && is_reg(a) && shift < 64,
+        Inst::Uxt { dst, rn: a, .. }
+        | Inst::Sxt { dst, rn: a, .. }
+        | Inst::Clz { dst, rn: a }
+        | Inst::Rbit { dst, rn: a } => is_reg(dst) && is_reg(a),
+        Inst::Cset { dst, cond } => is_reg(dst) && cond != Cond::Al,
+        Inst::LdrUoff { rt, rn: base, scaled_imm12, .. }
+        | Inst::StrUoff { rt, rn: base, scaled_imm12, .. } => {
+            is_reg(rt) && base_valid(base) && scaled_imm12 < 4096
+        }
+        Inst::Ldur { rt, rn: base, simm9, .. } | Inst::Stur { rt, rn: base, simm9, .. } => {
+            is_reg(rt) && base_valid(base) && simm9 >= -256 && simm9 <= 255
+        }
+        Inst::B { imm26 } | Inst::Bl { imm26 } => {
+            imm26 >= -(1 << 25) && imm26 < (1 << 25)
+        }
+        Inst::BCond { imm19, .. } => imm19 >= -(1 << 18) && imm19 < (1 << 18),
+        Inst::Cbz { rt, imm19 } | Inst::Cbnz { rt, imm19 } => {
+            is_reg(rt) && imm19 >= -(1 << 18) && imm19 < (1 << 18)
+        }
+        Inst::Br { rn: target } | Inst::Blr { rn: target } => is_reg(target),
+        Inst::MrsTpidrEl0 { rt } => is_reg(rt),
+        Inst::Ret | Inst::Svc { .. } | Inst::Nop | Inst::Brk { .. } => true,
+    }
+}
+
+/// Encodes one AArch64 instruction into its 32-bit machine word.
+fn encode_word(inst: &Inst) -> u32 {
+    match *inst {
+        Inst::MovZ { dst, imm16, hw } => {
+            0xD280_0000 | (((hw as u32) & 3) << 21) | ((imm16 as u32) << 5) | rd(dst)
+        }
+        Inst::MovK { dst, imm16, hw } => {
+            0xF280_0000 | (((hw as u32) & 3) << 21) | ((imm16 as u32) << 5) | rd(dst)
+        }
+        Inst::MovR { dst, src } => 0xAA00_03E0 | rm(src) | rd(dst),
+        Inst::MovFromSp { dst } => 0x9100_03E0 | rd(dst),
+        Inst::MovToSp { rn: src } => 0x9100_001F | rn(src),
+        Inst::AddSpImm { imm12 } => 0x9100_03FF | (((imm12 as u32) & 0xFFF) << 10),
+        Inst::SubSpImm { imm12 } => 0xD100_03FF | (((imm12 as u32) & 0xFFF) << 10),
+        Inst::AddSpReg { rm: rhs } => 0x8B20_63FF | rm(rhs),
+        Inst::SubSpReg { rm: rhs } => 0xCB20_63FF | rm(rhs),
+        Inst::AddImm { dst, rn: base, imm12 } => {
+            0x9100_0000 | (((imm12 as u32) & 0xFFF) << 10) | rn(base) | rd(dst)
+        }
+        Inst::SubImm { dst, rn: base, imm12 } => {
+            0xD100_0000 | (((imm12 as u32) & 0xFFF) << 10) | rn(base) | rd(dst)
+        }
+        Inst::SubsImm { dst, rn: base, imm12 } => {
+            0xF100_0000 | (((imm12 as u32) & 0xFFF) << 10) | rn(base) | rd(dst)
+        }
+        Inst::Alu3 { op, dst, rn: a, rm: b } => alu3_opcode(op) | rm(b) | rn(a) | rd(dst),
+        Inst::MSub { dst, rn: a, rm: b, ra: acc } => {
+            0x9B00_8000 | rm(b) | ra(acc) | rn(a) | rd(dst)
+        }
+        Inst::LslImm { dst, rn: a, shift } => {
+            let s = (shift as u32) & 63;
+            if s == 0 {
+                0xAA00_03E0 | rm(a) | rd(dst)
+            } else {
+                0xD340_0000 | ((64 - s) << 16) | ((63 - s) << 10) | rn(a) | rd(dst)
+            }
+        }
+        Inst::LsrImm { dst, rn: a, shift } => {
+            0xD340_FC00 | (((shift as u32) & 63) << 16) | rn(a) | rd(dst)
+        }
+        Inst::AsrImm { dst, rn: a, shift } => {
+            0x9340_FC00 | (((shift as u32) & 63) << 16) | rn(a) | rd(dst)
+        }
+        Inst::Uxt { w, dst, rn: a } => match w {
+            Width::W8 => 0x5300_1C00 | rn(a) | rd(dst),
+            Width::W16 => 0x5300_3C00 | rn(a) | rd(dst),
+            Width::W32 => 0x2A00_03E0 | rm(a) | rd(dst),
+            Width::W64 => 0xAA00_03E0 | rm(a) | rd(dst),
+        },
+        Inst::Sxt { w, dst, rn: a } => match w {
+            Width::W8 => 0x9340_1C00 | rn(a) | rd(dst),
+            Width::W16 => 0x9340_3C00 | rn(a) | rd(dst),
+            Width::W32 => 0x9340_7C00 | rn(a) | rd(dst),
+            Width::W64 => 0xAA00_03E0 | rm(a) | rd(dst),
+        },
+        Inst::Clz { dst, rn: a } => 0xDAC0_1000 | rn(a) | rd(dst),
+        Inst::Rbit { dst, rn: a } => 0xDAC0_0000 | rn(a) | rd(dst),
+        Inst::Cset { dst, cond } => 0x9A9F_07E0 | (cond.invert().code() << 12) | rd(dst),
+        Inst::LdrUoff { w, rt, rn: base, scaled_imm12 } => {
+            width_bits(w) | 0x3940_0000 | (((scaled_imm12 as u32) & 0xFFF) << 10) | base_rn(base) | rd(rt)
+        }
+        Inst::StrUoff { w, rt, rn: base, scaled_imm12 } => {
+            width_bits(w) | 0x3900_0000 | (((scaled_imm12 as u32) & 0xFFF) << 10) | base_rn(base) | rd(rt)
+        }
+        Inst::Ldur { w, rt, rn: base, simm9 } => {
+            width_bits(w) | 0x3840_0000 | ((bits32(simm9 as i32) & 0x1FF) << 12) | base_rn(base) | rd(rt)
+        }
+        Inst::Stur { w, rt, rn: base, simm9 } => {
+            width_bits(w) | 0x3800_0000 | ((bits32(simm9 as i32) & 0x1FF) << 12) | base_rn(base) | rd(rt)
+        }
+        Inst::B { imm26 } => 0x1400_0000 | (bits32(imm26) & 0x03FF_FFFF),
+        Inst::Bl { imm26 } => 0x9400_0000 | (bits32(imm26) & 0x03FF_FFFF),
+        Inst::BCond { cond, imm19 } => {
+            0x5400_0000 | ((bits32(imm19) & 0x7_FFFF) << 5) | cond.code()
+        }
+        Inst::Cbz { rt, imm19 } => 0xB400_0000 | ((bits32(imm19) & 0x7_FFFF) << 5) | rd(rt),
+        Inst::Cbnz { rt, imm19 } => 0xB500_0000 | ((bits32(imm19) & 0x7_FFFF) << 5) | rd(rt),
+        Inst::Br { rn: target } => 0xD61F_0000 | rn(target),
+        Inst::Blr { rn: target } => 0xD63F_0000 | rn(target),
+        Inst::Ret => 0xD65F_03C0,
+        Inst::Svc { imm16 } => 0xD400_0001 | ((imm16 as u32) << 5),
+        Inst::MrsTpidrEl0 { rt } => 0xD53B_D040 | rd(rt),
+        Inst::Nop => 0xD503_201F,
+        Inst::Brk { imm16 } => 0xD420_0000 | ((imm16 as u32) << 5),
+    }
+}
+
+/// Writes an AArch64 instruction in little-endian byte order at `at`, returning `at + 4`.
+pub fn try_encode(inst: &Inst, out: &mut [u8], at: usize) -> Option<usize> {
+    if can_encode(inst) && out.len() >= MAX_LENGTH && at <= out.len() - MAX_LENGTH {
+        let word = encode_word(inst);
+        out[at..at + MAX_LENGTH].copy_from_slice(&word.to_le_bytes());
+        Some(at + MAX_LENGTH)
+    } else {
+        None
+    }
+}

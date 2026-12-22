@@ -18,10 +18,11 @@ segment kind flags start file_size memory_size alignment =
     ++ flat_map (to_le_bytes w64) [ start, start, start ]
     ++ flat_map (to_le_bytes w64) [ file_size, memory_size, alignment ]
 
-abbrev pub headers : (text variables zeros end entry : ℕ) → List ℕ
-headers text variables zeros end entry =
+-- Uses 4 KiB `p_align` to match `Linker/Directory.antt`'s 4 KiB page spacing.
+abbrev headers_for : (machine text variables zeros end entry : ℕ) → List ℕ
+headers_for machine text variables zeros end entry =
     ([ 0x7f, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
-      ++ flat_map (to_le_bytes w16) [ 3, 62 ]  -- position-independent, for x86-64
+      ++ flat_map (to_le_bytes w16) [ 3, machine ]
       ++ to_le_bytes w32 1
       ++ flat_map (to_le_bytes w64) [ entry, 64, 1024 ]
       ++ to_le_bytes w32 0
@@ -33,6 +34,15 @@ headers text variables zeros end entry =
         segment 1 6 variables (zeros - variables) (end - variables) 4096,
         segment 2 4 520 (680 - 520) (680 - 520) 8, segment 0x6474e551 6 0 0 0 0,
         segment 4 4 456 (480 - 456) (480 - 456) 4 ]
+
+abbrev pub em_x86_64 : ℕ
+em_x86_64 = 62
+
+abbrev pub em_aarch64 : ℕ
+em_aarch64 = 183
+
+abbrev pub headers : (text variables zeros end entry : ℕ) → List ℕ
+headers = headers_for em_x86_64
 
 abbrev section : (name kind flags address start size link entry_size : ℕ) → List ℕ
 section name kind flags address start size link entry_size =
@@ -50,8 +60,14 @@ after_headers text variables =
     ++ [ 46, 115, 104, 115, 116, 114, 116, 97, 98, 0 ]
     ++ replicate (4096 - 1280 - 26) 0
 
-unfoldable pub header_page : Sizes → (entry : ℕ) → List ℕ
-header_page sizes entry =
-    headers (start_of sizes Text) (start_of sizes Data) (start_of sizes Bss) (end_of_image sizes)
-      entry
+abbrev header_page_for : (machine : ℕ) → Sizes → (entry : ℕ) → List ℕ
+header_page_for machine sizes entry =
+    headers_for machine (start_of sizes Text) (start_of sizes Data) (start_of sizes Bss)
+      (end_of_image sizes) entry
     ++ after_headers (start_of sizes Text) (start_of sizes Data)
+
+unfoldable pub header_page : Sizes → (entry : ℕ) → List ℕ
+header_page = header_page_for em_x86_64
+
+unfoldable pub header_page_aarch64 : Sizes → (entry : ℕ) → List ℕ
+header_page_aarch64 = header_page_for em_aarch64

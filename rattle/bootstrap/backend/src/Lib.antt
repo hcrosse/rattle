@@ -12,6 +12,7 @@ pub mod Runtime
 pub mod Arithmetic
 pub mod Streams
 pub mod X64
+pub mod AArch64
 pub mod Symbols
 pub mod Source
 pub mod Commands
